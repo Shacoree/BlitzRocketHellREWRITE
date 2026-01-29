@@ -17,21 +17,22 @@
 #include <sdkhooks>
 #include <tf2items>
 #include <tf2_stocks>
-#include <freak_fortress_2>
-#include <freak_fortress_2_subplugin>
+#include <cfgmap>
+#include <ff2r>
 #include <morecolors>
-#tryinclude <freak_fortress_2_extras>
 #include <ff2_dynamic_defaults>
 #undef REQUIRE_PLUGIN
 #tryinclude <revivemarkers>
 #tryinclude <goomba>
 #define REQUIRE_PLUGIN
+#define this_plugin_name "s93_blitzkrieg"
 
 // sarysa's code
 #define MAX_CENTER_TEXT_LENGTH 512
 #define COND_RUNE_STRENGTH TFCond:90
 #define BLITZKRIEG_COND_CRIT TFCond_HalloweenCritCandy // this one won't derp out for any reason, while medics can screw up Kritzkrieg
 #define MAX_PLAYERS_ARRAY 36
+#define MAX_BOSS_CLIENTS 64 // adjust as needed
 #define MAX_ENTITY_CLASSNAME_LENGTH 48
 #define MAX_EFFECT_NAME_LENGTH 48
 #define MAX_SOUND_FILE_LENGTH 80
@@ -140,11 +141,12 @@ bool BossIsWinner = false;
 bool hooksEnabled = false;
 int rocketCount=0;
 bool IsBlitzkrieg[MAXPLAYERS+1];
+static bool givenSurvivalPoints[MAXPLAYERS+1];
 
 // Reanimators
 new MaxClientRevives;
 new ReviveMarkerDecayTime;
-new clientRevives[MAXPLAYERS+1]=0;
+new clientRevives[MAXPLAYERS+1] = { 0 };
 new reviveMarker[MAXPLAYERS+1];
 new bool:ChangeClass[MAXPLAYERS+1] = { false, ... };
 new currentTeam[MAXPLAYERS+1] = {0, ... };
@@ -164,7 +166,7 @@ new Handle:cvarVisibility, cvalVisibility;
 new Handle:cvarNoRestrict, cvalNoRestrict;
 #endif
 
-new String:BOuttro[PLATFORM_MAX_PATH];
+//new String:BOuttro[PLATFORM_MAX_PATH];
 
 // many, many timer replacements
 new Float:Blitzkrieg_FindBlitzkriegAt;
@@ -334,6 +336,12 @@ stock void SaveStatCookie(int client)
 
 stock void LoadStatCookie(int client)
 {
+	if (client <= 0 || client > MaxClients)
+        return;
+
+    if (!IsClientInGame(client) || IsFakeClient(client))
+        return;
+	
 	char statCookie[256];
 	GetClientCookie(client, winCookie, statCookie, sizeof(statCookie));
 	bWins[client] = StringToInt(statCookie);
@@ -531,7 +539,6 @@ public Blitzkrieg_PrecacheSounds() // sarysa 2015-03-25, OnMapStart() NEVER work
 		PrecacheSound(BlitzIsVictorious[i], true);
 	}
 }
-
 public OnPluginStart2()
 {
 	// almost every hook here was moved out, to only activate when it's Blitzkrieg's turn.
@@ -549,17 +556,18 @@ public OnPluginStart2()
 	}
 
 	PrepareStatTrakCookie();
+	
+	// sarysa 2015-03-25, this is the first place sounds get precached.
+	// note that this sometimes precaches here will fail when the server is first started.
+	// this is mainly a problem with old forks of FF2, like VSP and DISC-FF
 	StatHUDS=CreateHudSynchronizer();
 	BossHUDS=CreateHudSynchronizer();
 	ClientHUDS=CreateHudSynchronizer();
 	counterHUD=CreateHudSynchronizer();
-	// sarysa 2015-03-25, this is the first place sounds get precached.
-	// note that this sometimes precaches here will fail when the server is first started.
-	// this is mainly a problem with old forks of FF2, like VSP and DISC-FF
 	Blitzkrieg_PrecacheSounds();
 	Blitzkrieg_PrecacheModels();
 		
-	if(FF2_GetRoundState()==1)
+	if(FF2R_GetGamemodeType() != 0)
 	{
 		Blitzkrieg_HookAbilities();
 	}
@@ -651,7 +659,7 @@ public Action:OnDeflectObject(Handle:event, const String:name[], bool:dontBroadc
 	
 	if(!IsBoss(client) && IsValidClient(client, true))
 	{
-		static deflected[MAXPLAYERS+1]=0;
+		static deflected[MAXPLAYERS+1]= { 0 };
 		static deflect;
 		deflect+=deflected[client];
 		if(deflect>=5)
@@ -663,7 +671,11 @@ public Action:OnDeflectObject(Handle:event, const String:name[], bool:dontBroadc
 			FireEvent(hPoints);
 					
 			new pts=1;
-			FF2_SetQueuePoints(client, FF2_GetQueuePoints(client)+pts);
+			int damage, healing, assist;
+			FF2R_GetClientScore(client, damage, healing, assist);
+
+			// example: add bonus assist points
+			FF2R_SetClientAssist(client, assist + pts);
 			CPrintToChat(client, "{olive}[FF2]{default} You have earned %i queue points for deflecting %i times", pts, deflected[client]);
 			deflect-=deflected[client];
 		}
@@ -706,7 +718,7 @@ stock void PrepareMarkers()
 			case 1: SetConVarInt(cvarNoRestrict, 0);
 		}
 								
-		switch(FF2_GetBossTeam())
+		switch(GetClientTeam(blitzBossIdx))
 		{ 
 			case 2: if(cvalTeamRestrict != 2) SetConVarInt(cvarTeamRestrict, 2);
 			case 3: if(cvalTeamRestrict != 1) SetConVarInt(cvarTeamRestrict, 1);
@@ -719,7 +731,7 @@ stock void PrepareMarkers()
 public Blitzkrieg_HookAbilities()
 {
 	// Here, we have a config for blitzkrieg's rounds //
-	if (!FF2_IsFF2Enabled())
+	if (FF2R_GetGamemodeType() == 0)
 		return;
 		
 	rocketCount=0;
@@ -746,16 +758,19 @@ public Blitzkrieg_HookAbilities()
 			
 		IsBlitzkrieg[clientIdx]=false;
 		
-		new bossIdx = FF2_GetBossIndex(clientIdx);
+		new bossIdx = clientIdx;
 		if(bossIdx>=0)
 		{
-			if (FF2_HasAbility(bossIdx, this_plugin_name, BLITZSETUP))
+			if (FF2R_GetBossData(bossIdx))
+				return;
+
+			if (FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP))
 			{	
 				IsBlitzkrieg[clientIdx]=true;
 				blitzBossIdx=bossIdx;
 				
 				// Load Strings
-				if(FF2_HasAbility(bossIdx, this_plugin_name, "blitzkrieg_phrases"))
+				if(FF2R_GetBossData(bossIdx).GetAbility("blitzkrieg_phrases"))
 				{
 					for(int client=1; client<=MaxClients; client++)
 					{
@@ -873,50 +888,52 @@ public Blitzkrieg_HookAbilities()
 						}					
 						
 						ReadCenterText(bossIdx, "blitzkrieg_phrases", arg+47, BMO_MedicExploitAlert[client]);
-						if(!BMO_MedicExploitAlert[client])
+						if(!BMO_MedicExploitAlert[client][0])
 						{
 							ReadCenterText(bossIdx, "blitzkrieg_phrases", 47, BMO_MedicExploitAlert[client]);
 						}
 						ReadCenterText(bossIdx, "blitzkrieg_phrases", arg+48, BHS_Stats[client]);
-						if(!BHS_Stats[client])
+						if(!BHS_Stats[client][0])
 						{
 							ReadCenterText(bossIdx, "blitzkrieg_phrases", 48, BHS_Stats[client]);
 						}
 						ReadCenterText(bossIdx, "blitzkrieg_phrases", arg+49, BHS_MyStats[client]);
-						if(!BHS_MyStats[client])
+						if(!BHS_MyStats[client][0])
 						{
 							ReadCenterText(bossIdx, "blitzkrieg_phrases", 49, BHS_MyStats[client]);
 						}
 						ReadCenterText(bossIdx, "blitzkrieg_phrases", arg+50, specHUD[client]);
-						if(!specHUD[client])
+						if(!specHUD[client][0])
 						{
 							ReadCenterText(bossIdx, "blitzkrieg_phrases", 50, specHUD[client]);
 						}
 						ReadCenterText(bossIdx, "blitzkrieg_phrases", arg+51, specHUD2[client]);
-						if(!specHUD2[client])
+						if(!specHUD2[client][0])
 						{
 							ReadCenterText(bossIdx, "blitzkrieg_phrases", 51, specHUD2[client]);
 						}
 						ReadCenterText(bossIdx, "blitzkrieg_phrases", arg+52, specHUD3[client]);
-						if(!specHUD3[client])
+						if(!specHUD3[client][0])
 						{
 							ReadCenterText(bossIdx, "blitzkrieg_phrases", 52, specHUD3[client]);
 						}
 						ReadCenterText(bossIdx, "blitzkrieg_phrases", arg+53, statHUD[client]);
-						if(!statHUD[client])
+						if(!statHUD[client][0])
 						{
 							ReadCenterText(bossIdx, "blitzkrieg_phrases", 53, statHUD[client]);
 						}
 						ReadCenterText(bossIdx, "blitzkrieg_phrases", arg+54, BHS_NoMoreRevives[client]);
-						if(!BHS_NoMoreRevives[client])
+						if(!BHS_NoMoreRevives[client][0])
 						{
 							ReadCenterText(bossIdx, "blitzkrieg_phrases", 54, BHS_NoMoreRevives[client]);
 						}
 					}
 				}
-				
+				if (!FF2R_GetBossData(bossIdx))
+					return;
+
 				// sarysa: misc overrides
-				if (FF2_HasAbility(bossIdx, this_plugin_name, BMO_STRING))
+				if (FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING))
 				{
 					BMO_ActiveThisRound = true;
 					BMO_CurrentIsBlizkrieg = false;
@@ -924,9 +941,14 @@ public Blitzkrieg_HookAbilities()
 				
 					for (new i = 2; i <= 3; i++)
 					{
+						
 						static String:colorStr[(HEX_OR_DEC_STRING_LENGTH + 1) * MAX_ROCKET_TYPES];
 						static String:colorStrs[MAX_ROCKET_TYPES][HEX_OR_DEC_STRING_LENGTH];
-						FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, BMO_STRING, i, colorStr, sizeof(colorStr));
+						
+						char key[16];
+						FormatEx(key, sizeof(key), "arg%d", i);
+						FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetString(key, colorStr, sizeof(colorStr));
+						//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, BMO_STRING, i, colorStr, sizeof(colorStr));
 						new count = ExplodeString(colorStr, ";", colorStrs, MAX_ROCKET_TYPES, HEX_OR_DEC_STRING_LENGTH);
 						if (count != MAX_ROCKET_TYPES)
 						{
@@ -938,12 +960,18 @@ public Blitzkrieg_HookAbilities()
 						for (new j = 0; j < MAX_ROCKET_TYPES; j++)
 							BMO_Recolors[i-2][j] = ReadHexOrDecInt(colorStrs[j]);
 					}
-					BMO_CritDamageMultiplier = FF2_GetAbilityArgumentFloat(bossIdx, this_plugin_name, BMO_STRING, 4);
-					BMO_StrengthDamageMultiplier = FF2_GetAbilityArgumentFloat(bossIdx, this_plugin_name, BMO_STRING, 5);
+					
+					
+					BMO_CritDamageMultiplier = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetFloat("arg4");
+					BMO_StrengthDamageMultiplier = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetFloat("arg5");
 					static String:radiusStr[MAX_ROCKET_LEVELS * 10];
 					static String:radiusStrs[MAX_ROCKET_LEVELS][10];
-					FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, BMO_STRING, 6, radiusStr, sizeof(radiusStr));
-					BMO_NoIntroOutroSounds = FF2_GetAbilityArgument(bossIdx, this_plugin_name, BMO_STRING, 7);
+					
+					FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetString("arg6", radiusStr, sizeof(radiusStr));
+					
+					//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, BMO_STRING, 6, radiusStr, sizeof(radiusStr));
+					
+					BMO_NoIntroOutroSounds = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetInt("arg7");
 					ExplodeString(radiusStr, ";", radiusStrs, MAX_ROCKET_LEVELS, 10);
 					for (new i = 0; i < MAX_ROCKET_LEVELS; i++)
 					{
@@ -953,18 +981,20 @@ public Blitzkrieg_HookAbilities()
 					}
 
 					// meeeeeedic
-					BMO_MedicLimitPercent = FF2_GetAbilityArgumentFloat(bossIdx, this_plugin_name, BMO_STRING, 8);
+					BMO_MedicLimitPercent = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetFloat("arg8");
 					if (BMO_MedicLimitPercent >= 1.0)
 					{
 						BMO_MedicLimitPercent = 0.0;
-						BMO_NormalMedicLimit = FF2_GetAbilityArgument(bossIdx, this_plugin_name, BMO_STRING, 8);
+						BMO_NormalMedicLimit = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetInt("arg8");
 					}
-					BMO_CrossbowIdx = FF2_GetAbilityArgument(bossIdx, this_plugin_name, BMO_STRING, 9, 305);
-					FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, BMO_STRING, 10, BMO_CrossbowArgs, MAX_WEAPON_ARG_LENGTH);
 					
-					BMO_FlatGoombaDamage = FF2_GetAbilityArgumentFloat(bossIdx, this_plugin_name, BMO_STRING, 11);
-					BMO_GoombaDamageFactor = FF2_GetAbilityArgumentFloat(bossIdx, this_plugin_name, BMO_STRING, 12);
-					new Float:roundLimit = FF2_GetAbilityArgumentFloat(bossIdx, this_plugin_name, BMO_STRING, 13);
+					BMO_CrossbowIdx = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetInt("arg9", 305);
+					FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetString("arg10", BMO_CrossbowArgs, MAX_WEAPON_ARG_LENGTH);
+					//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, BMO_STRING, 10, BMO_CrossbowArgs, MAX_WEAPON_ARG_LENGTH);
+					
+					BMO_FlatGoombaDamage = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetFloat("arg11");
+					BMO_GoombaDamageFactor = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetFloat("arg12");
+					new Float:roundLimit = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetFloat("arg13");
 					if (roundLimit > 0.0)
 					{
 						BMO_RoundEndsAt = GetEngineTime() + roundLimit;
@@ -984,7 +1014,10 @@ public Blitzkrieg_HookAbilities()
 
 				// sarysa: map difficulty overrides
 				new difficultyOverride = -1;
-				if (FF2_HasAbility(bossIdx, this_plugin_name, BMDO_STRING))
+				if (!FF2R_GetBossData(bossIdx))
+					return;
+
+				if (FF2R_GetBossData(bossIdx).GetAbility(BMDO_STRING))
 				{
 					// get this map's name
 					static String:mapName[PLATFORM_MAX_PATH];
@@ -993,14 +1026,18 @@ public Blitzkrieg_HookAbilities()
 					// get difficulty values
 					static String:difficultyStr[18 * 5];
 					static String:difficultyStrs[18][5];
-					FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, BMDO_STRING, 1, difficultyStr, sizeof(difficultyStr));
+					FF2R_GetBossData(bossIdx).GetAbility(BMDO_STRING).GetString("arg1", difficultyStr, sizeof(difficultyStr));
+					//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, BMDO_STRING, 1, difficultyStr, sizeof(difficultyStr));
 					ExplodeString(difficultyStr, ";", difficultyStrs, 18, 5);
 					for (new i = 2; i <= 18; i++)
 					{
 						if (!IsEmptyString(difficultyStrs[i-2]))
 						{
 							static String:mapList[512];
-							FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, BMDO_STRING, i, mapList, sizeof(mapList));
+							char key[16];
+							FormatEx(key, sizeof(key), "arg%d", i);
+							FF2R_GetBossData(bossIdx).GetAbility(BMDO_STRING).GetString(key, mapList, sizeof(mapList));
+							//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, BMDO_STRING, i, mapList, sizeof(mapList));
 							if (!IsEmptyString(mapList) && StrContains(mapList, mapName, false) >= 0)
 							{
 								difficultyOverride = StringToInt(difficultyStrs[i-2]);
@@ -1021,18 +1058,25 @@ public Blitzkrieg_HookAbilities()
 				{
 					static String:abilityName[60];
 					Format(abilityName, sizeof(abilityName), BWO_PREFIX, abilityIdx);
-					if (FF2_HasAbility(bossIdx, this_plugin_name, abilityName))
+					if (!FF2R_GetBossData(bossIdx))
+						return;
+
+					if (FF2R_GetBossData(bossIdx).GetAbility(abilityName))
 					{
 						new weaponIdx = 0;
 						for (new argIdx = 1; argIdx <= 18; argIdx++)
 						{
+							char key[16];
+							FormatEx(key, sizeof(key), "arg%d", argIdx);
 							if (argIdx % 2 == 1)
-								weaponIdx = FF2_GetAbilityArgument(bossIdx, this_plugin_name, abilityName, argIdx);
+								weaponIdx = FF2R_GetBossData(bossIdx).GetAbility(abilityName).GetInt(key);
 							else
 							{
 								if (weaponIdx <= 0)
 									continue; // allow sequential breaks, i.e. if one is hastily moved
-								FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, abilityName, argIdx, BWO_WeaponArgs[BWO_Count], MAX_WEAPON_ARG_LENGTH);
+								FormatEx(key, sizeof(key), "arg%d", argIdx);
+								FF2R_GetBossData(bossIdx).GetAbility(abilityName).GetString(key, BWO_WeaponArgs[BWO_Count], MAX_WEAPON_ARG_LENGTH);
+								//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, abilityName, argIdx, BWO_WeaponArgs[BWO_Count], MAX_WEAPON_ARG_LENGTH);
 								BWO_WeaponIndexes[BWO_Count] = weaponIdx;
 								if (PRINT_DEBUG_INFO)
 									PrintToServer("[Blitzkrieg] (%d) Adding weapon override %d with stats %s", BWO_Count, weaponIdx, BWO_WeaponArgs[BWO_Count]);
@@ -1059,20 +1103,21 @@ public Blitzkrieg_HookAbilities()
 				Blitz_HUDSync=GetEngineTime()+0.3;
 				
 				// Custom Weapon Handler System
-				UseCustomWeapons=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 3); // use custom weapons
+				
+				UseCustomWeapons=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg3"); // use custom weapons
 				if(UseCustomWeapons)
 				{
 					PostSetup();
 				}
 				
 				// Weapon Difficulty
-				DifficultyLevel=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 1, 2);
+				DifficultyLevel=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg3", 2);
 				if (difficultyOverride != -1)
 					DifficultyLevel = difficultyOverride;
 				PrintToServer("difficulty will be %d", DifficultyLevel);
 				
-				MinDifficulty=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 10, 2); // Minimum level to roll on random mode
-				MaxDifficulty=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 11, 5); // Max level to roll on random mode
+				MinDifficulty=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg10", 2); // Minimum level to roll on random mode
+				MaxDifficulty=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg11", 5); // Max level to roll on random mode
 				
 				if(!DifficultyLevel)
 				{
@@ -1081,10 +1126,10 @@ public Blitzkrieg_HookAbilities()
 				}
 
 				// Weapon Stuff
-				WeaponMode=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 2);
-				RageRockets=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 5, 180); // RAGE/Weaponswitch Ammo
-				LifeLossRockets=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 6, 360); // Blitzkrieg Rampage Ammo
-				RoundStartMode=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 7); // Start with launcher or no (with melee mode)
+				WeaponMode=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg2");
+				RageRockets=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg5", 180); // RAGE/Weaponswitch Ammo
+				LifeLossRockets=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg6", 360); // Blitzkrieg Rampage Ammo
+				RoundStartMode=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg7"); // Start with launcher or no (with melee mode)
 			
 				SetHudTextParams(-1.0, 0.67, 5.0, 255, 255, 255, 255);
 				PlotTwist(clientIdx, false, view_as<bool>(WeaponMode));
@@ -1096,11 +1141,11 @@ public Blitzkrieg_HookAbilities()
 						Blitz_WaveTick=GetEngineTime()+1.0;
 						
 						// Disable FF2's countdown timer and use Blitzkrieg's own
-						playerCT=GetConVarInt(FindConVar("ff2_countdown_players"));
+						/*playerCT=GetConVarInt(FindConVar("ff2_countdown_players"));
 						if(playerCT)
 						{
 							SetConVarInt(FindConVar("ff2_countdown_players"),0);
-						}
+						}*/
 					}
 					case 0:
 					{
@@ -1109,20 +1154,20 @@ public Blitzkrieg_HookAbilities()
 				}
 
 				// Misc
-				AlertMode=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 4); // Voice Lines
-				MaxClientRevives=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 8); // Allow Reanimator
-				ReviveMarkerDecayTime=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 9); // Reanimator decay time
-				LevelUpgrade=FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 12); // Allow Blitzkrieg to change difficulty level on random mode?
+				AlertMode=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg4"); // Voice Lines
+				MaxClientRevives=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg8"); // Allow Reanimator
+				ReviveMarkerDecayTime=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg9"); // Reanimator decay time
+				LevelUpgrade=FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg12"); // Allow Blitzkrieg to change difficulty level on random mode?
 			
 				RefreshDifficulty(DifficultyLevel);
 			
-				rMaxBounces = FF2_GetAbilityArgument(bossIdx,this_plugin_name,BLITZSETUP, 14); // Projectile Bounce
-				timeExtension = FF2_GetAbilityArgument(bossIdx, this_plugin_name, BLITZSETUP, 15);
-				startTime = FF2_GetAbilityArgument(bossIdx, this_plugin_name, BLITZSETUP, 16, 60);
-				maxWaves = FF2_GetAbilityArgument(bossIdx, this_plugin_name, BLITZSETUP, 17);
-				RNGesus = bool:FF2_GetAbilityArgument(bossIdx, this_plugin_name, BLITZSETUP, 18);
+				rMaxBounces = FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg14"); // Projectile Bounce
+				timeExtension = FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg15");
+				startTime = FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg16", 60);
+				maxWaves = FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg17");
+				RNGesus = bool:FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetInt("arg18");
 				
-				DiffMultiplier = FF2_GetAbilityArgumentFloat(bossIdx, this_plugin_name, BLITZSETUP, 19, 0.25);
+				DiffMultiplier = FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP).GetFloat("arg19", 0.25);
 				
 				if(LevelUpgrade)
 					Blitz_AdminTauntAt = GetEngineTime() + 6.0;
@@ -1143,17 +1188,20 @@ public Blitzkrieg_HookAbilities()
 		if (!IsValidClient(clientIdx, true))
 			continue;
 			
-		new bossIdx = FF2_GetBossIndex(clientIdx);
+		new bossIdx = clientIdx;
 		if (bossIdx < 0)
 			continue;
 			
-		if ((SPT_CanUse[clientIdx] = FF2_HasAbility(bossIdx, this_plugin_name, SPT_STRING)) == true)
+		if (!FF2R_GetBossData(bossIdx))
+			return;
+
+		if ((SPT_CanUse[clientIdx] = (FF2R_GetBossData(bossIdx).GetAbility(SPT_STRING)) != null))
 		{
 			SPT_ActiveThisRound = true;
 			SPT_NextCenterTextAt[clientIdx] = GetEngineTime() + 1.0;
 			SPT_ChargesRemaining[clientIdx] = 0;
 
-			new keyId = FF2_GetAbilityArgument(bossIdx, this_plugin_name, SPT_STRING, 1);
+			new keyId = FF2R_GetBossData(bossIdx).GetAbility(SPT_STRING).GetInt("arg1");
 			if (keyId == 1)
 				SPT_KeyToUse[clientIdx] = IN_ATTACK;
 			else if (keyId == 2)
@@ -1167,16 +1215,18 @@ public Blitzkrieg_HookAbilities()
 				SPT_KeyToUse[clientIdx] = IN_RELOAD;
 				PrintHintText(clientIdx, "Invalid key specified for point teleport. Using RELOAD.\nNotify your admin!");
 			}
-			SPT_NumSkills[clientIdx] = FF2_GetAbilityArgument(bossIdx, this_plugin_name, SPT_STRING, 2);
-			SPT_MaxDistance[clientIdx] = FF2_GetAbilityArgumentFloat(bossIdx, this_plugin_name, SPT_STRING, 3);
+			SPT_NumSkills[clientIdx] = FF2R_GetBossData(bossIdx).GetAbility(SPT_STRING).GetInt("arg2");
+			SPT_MaxDistance[clientIdx] = FF2R_GetBossData(bossIdx).GetAbility(SPT_STRING).GetFloat("arg3");
 			ReadCenterText(bossIdx, SPT_STRING, 4, SPT_CenterText);
-			FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, SPT_STRING, 5, SPT_OldLocationParticleEffect, MAX_EFFECT_NAME_LENGTH);
-			FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, SPT_STRING, 6, SPT_NewLocationParticleEffect, MAX_EFFECT_NAME_LENGTH);
+			FF2R_GetBossData(bossIdx).GetAbility(SPT_STRING).GetString("arg5", SPT_OldLocationParticleEffect, MAX_EFFECT_NAME_LENGTH);
+			//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, SPT_STRING, 5, SPT_OldLocationParticleEffect, MAX_EFFECT_NAME_LENGTH);
+			FF2R_GetBossData(bossIdx).GetAbility(SPT_STRING).GetString("arg6", SPT_NewLocationParticleEffect, MAX_EFFECT_NAME_LENGTH);
+			//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, SPT_STRING, 6, SPT_NewLocationParticleEffect, MAX_EFFECT_NAME_LENGTH);
 			ReadSound(bossIdx, SPT_STRING, 7, SPT_UseSound);
-			SPT_PreserveMomentum[clientIdx] = FF2_GetAbilityArgument(bossIdx, this_plugin_name, SPT_STRING, 8) == 1;
-			SPT_AddCharges[clientIdx] = FF2_GetAbilityArgument(bossIdx, this_plugin_name, SPT_STRING, 9) == 1;
-			SPT_EmptyClipOnTeleport[clientIdx] = FF2_GetAbilityArgument(bossIdx, this_plugin_name, SPT_STRING, 10) == 1;
-			SPT_AttackDelayOnTeleport[clientIdx] = FF2_GetAbilityArgumentFloat(bossIdx, this_plugin_name, SPT_STRING, 11);
+			SPT_PreserveMomentum[clientIdx] = FF2R_GetBossData(bossIdx).GetAbility(SPT_STRING).GetInt("arg8") == 1;
+			SPT_AddCharges[clientIdx] = FF2R_GetBossData(bossIdx).GetAbility(SPT_STRING).GetInt("arg9") == 1;
+			SPT_EmptyClipOnTeleport[clientIdx] = FF2R_GetBossData(bossIdx).GetAbility(SPT_STRING).GetInt("arg10") == 1;
+			SPT_AttackDelayOnTeleport[clientIdx] = FF2R_GetBossData(bossIdx).GetAbility(SPT_STRING).GetFloat("arg11");
 			
 			SPT_KeyDown[clientIdx] = (GetClientButtons(clientIdx) & SPT_KeyToUse[clientIdx]) != 0;
 			
@@ -1248,7 +1298,10 @@ stock int Client_GetLanguageArgOffset(int client, int boss, const char[] ability
 	Format(language, sizeof(language), "%s", language);
 	for(int argument=0;argument<=MaxArgIncrement;argument+=100)
 	{
-		FF2_GetAbilityArgumentString(boss, this_plugin_name, ability_name, argument+1, text, sizeof(text));
+		char key[16];
+		FormatEx(key, sizeof(key), "arg%d", argument+1);
+		FF2R_GetBossData(boss).GetAbility(ability_name).GetString(key, text, sizeof(text));
+		//FF2_GetAbilityArgumentString(boss, this_plugin_name, ability_name, argument+1, text, sizeof(text));
 		if(text[0] && StrEqual(language, text, false))
 		{
 			return argument;
@@ -1262,7 +1315,7 @@ public NullRockets()
 	new ent = -1, owner;
 	while ((ent = FindEntityByClassname(ent, "tf_projectile_rocket")) != -1)
 	{
-		if((owner=GetEntPropEnt(ent, Prop_Send, "m_hOwnerEntity"))<=MaxClients && owner>0 && FF2_GetBossIndex(owner)>=0)
+		if((owner=GetEntPropEnt(ent, Prop_Send, "m_hOwnerEntity"))<=MaxClients && owner>0 && owner>=0)
 		{
 			AcceptEntityInput(ent, "Kill");
 		}
@@ -1302,9 +1355,9 @@ public Action:OnRoundEnd(Handle:event, const String:name[], bool:dontBroadcast)
 		blitzisboss = false;
 		Blitz_RemoveHooks();
 
-		if(GetEventInt(event, "winning_team") == FF2_GetBossTeam())
+		if(GetEventInt(event, "winning_team") == GetClientTeam(blitzBossIdx))
 			BossIsWinner = true;
-		else if (GetEventInt(event, "winning_team") == ((FF2_GetBossTeam()==_:TFTeam_Blue) ? (_:TFTeam_Red) : (_:TFTeam_Blue)))
+		else if (GetEventInt(event, "winning_team") == ((GetClientTeam(blitzBossIdx)==_:TFTeam_Blue) ? (_:TFTeam_Red) : (_:TFTeam_Blue)))
 			BossIsWinner = false;
 		
 		for(new client=1;client<=MaxClients;client++)
@@ -1355,8 +1408,13 @@ public Action:OnRoundEnd(Handle:event, const String:name[], bool:dontBroadcast)
 
 stock float GetDuration(int boss, const char[] ability_name, int arg, bool isEngineTime=true)
 {
-	if(!isEngineTime)	return FF2_GetAbilityArgumentFloat(boss,this_plugin_name,ability_name,arg,5.0);
-	return GetEngineTime() + FF2_GetAbilityArgumentFloat(boss,this_plugin_name,ability_name,arg,5.0);
+	char key[16];
+	FormatEx(key, sizeof(key), "arg%d", arg);				
+	if(!isEngineTime)
+	{
+		return FF2R_GetBossData(boss).GetAbility(ability_name).GetFloat(key, 5.0);
+	}
+	return GetEngineTime() + FF2R_GetBossData(boss).GetAbility(ability_name).GetFloat(key, 5.0);
 }
 
 // Blitzkrieg's Rage & Death Effect //
@@ -1365,7 +1423,7 @@ public Action:FF2_OnAbility2(boss,const String:plugin_name[],const String:abilit
 {
 	// sarysa 2015-03-25, putting this here before the variables with the exact same name sans one capital letter
 	// which, btw, is extremely confusing to read...
-	if (!RoundInProgress || strcmp(plugin_name, this_plugin_name) != 0 || FF2_GetRoundState()!=1)
+	if (!RoundInProgress || strcmp(plugin_name, this_plugin_name) != 0 || FF2R_GetGamemodeType() == 0)
 		return Plugin_Continue; // no end of round glitches, please.
 	if (!strcmp(ability_name, SPT_STRING))
 	{
@@ -1374,12 +1432,12 @@ public Action:FF2_OnAbility2(boss,const String:plugin_name[],const String:abilit
 	}
 
 	// back to shadow93's code
-	new client=GetClientOfUserId(FF2_GetBossUserId(boss));
+	new client=GetClientOfUserId(blitzBossIdx);
 	if (!strcmp(ability_name,"blitzkrieg_barrage")) 	// UBERCHARGE, KRITZKRIEG & CROCKET HELL
 	{	
 		if(WeaponMode && GetRandomFloat(0.00,1.0)<=0.05 && RNGesus) // baka?
 		{
-			NullRockets();
+			//NullRockets();
 			ForcePlayerSuicide(client);
 			return Plugin_Continue;
 		}
@@ -1389,7 +1447,7 @@ public Action:FF2_OnAbility2(boss,const String:plugin_name[],const String:abilit
 			
 		if(WeaponMode)
 		{
-			NullRockets();
+			//NullRockets();
 		}
 			
 		if(TF2_IsPlayerInCondition(client, TFCond_Dazed))
@@ -1425,7 +1483,7 @@ public Action:FF2_OnAbility2(boss,const String:plugin_name[],const String:abilit
 							if(IsRandomDifficultyMode)
 								DifficultyLevel=MinDifficulty;
 							else
-								DifficultyLevel=FF2_GetAbilityArgument(boss,this_plugin_name,BLITZSETUP, 1, 2);
+								DifficultyLevel=FF2R_GetBossData(boss).GetAbility(BLITZSETUP).GetInt("arg1", 2);
 						}
 						default: DifficultyLevel+=1;
 					}
@@ -1472,7 +1530,7 @@ public Action:FF2_OnAbility2(boss,const String:plugin_name[],const String:abilit
 		
 		if(WeaponMode)
 		{
-			NullRockets();
+			//NullRockets();
 		}
 			
 		if(TF2_IsPlayerInCondition(client, TFCond_Dazed))
@@ -1485,24 +1543,15 @@ public Action:FF2_OnAbility2(boss,const String:plugin_name[],const String:abilit
 		//RAGE Voice lines depending on Blitzkrieg's current player class (Blitzkrieg is two classes in 1 - Medic / Soldier soul in the same body)
 		if(!(BMO_Flags & BMO_FLAG_NO_VOICE_MESSAGES))
 		{
-			new String:sound[PLATFORM_MAX_PATH];
 			switch(TF2_GetPlayerClass(client))
 			{
 				case TFClass_Medic: // Medic
 				{
-					if(FF2_RandomSound("sound_blitz_medicrage", sound, sizeof(sound), boss))
-					{
-						EmitSoundToAll(sound, client);
-						EmitSoundToAll(sound, client);
-					}		
+					PlayBossSound(boss, "sound_blitz_medicrage");
 				}
 				case TFClass_Soldier: // Soldier
 				{
-					if(FF2_RandomSound("sound_blitz_soldierrage", sound, sizeof(sound), boss))
-					{
-						EmitSoundToAll(sound, client);
-						EmitSoundToAll(sound, client);
-					}	
+					PlayBossSound(boss, "sound_blitz_soldierrage");
 				}
 			}
 		}
@@ -1546,30 +1595,27 @@ void PlotTwist(client, bool barrage=false, bool noMelee=false)
 {
 	if(barrage)
 	{
-		int boss=FF2_GetBossIndex(client);
+		int boss=client;
 		if(!(BMO_Flags & BMO_FLAG_KEEP_PLAYER_CLASS) || !(BMO_Flags & BMO_FLAG_NO_VOICE_MESSAGES))
 		{
-			new String:sound[PLATFORM_MAX_PATH];
 			switch(TF2_GetPlayerClass(client))
 			{
 				case TFClass_Medic: // Medic
 				{
 					if(!(BMO_Flags & BMO_FLAG_KEEP_PLAYER_CLASS))
 						TF2_SetPlayerClass(client, TFClass_Soldier, _, false);
-					if(boss>=0 && FF2_RandomSound("sound_blitz_soldiermode", sound, sizeof(sound), boss) && !(BMO_Flags & BMO_FLAG_NO_VOICE_MESSAGES))
+					if(boss>=0 && !(BMO_Flags & BMO_FLAG_NO_VOICE_MESSAGES))
 					{
-						EmitSoundToAll(sound);
-						EmitSoundToAll(sound);
+						PlayBossSound(boss, "sound_blitz_soldiermode");
 					}
 				}
 				case TFClass_Soldier: // Soldier
 				{
 					if(!(BMO_Flags & BMO_FLAG_KEEP_PLAYER_CLASS))
 						TF2_SetPlayerClass(client, TFClass_Medic, _, false);
-					if(boss>=0 && FF2_RandomSound("sound_blitz_medicmode", sound, sizeof(sound), boss) && !(BMO_Flags & BMO_FLAG_NO_VOICE_MESSAGES))
+					if(boss>=0 && !(BMO_Flags & BMO_FLAG_NO_VOICE_MESSAGES))
 					{
-						EmitSoundToAll(sound);
-						EmitSoundToAll(sound);
+						PlayBossSound(boss, "sound_blitz_medicmode");
 					}	
 				}
 			}
@@ -1819,8 +1865,8 @@ public Action:OnAnnounce(Handle:event, const String:name[], bool:dontBroadcast)
 		GetEventString(event, "sound", strAudio, sizeof(strAudio));
 		if(strncmp(strAudio, "Game.Your", 9) == 0 || strcmp(strAudio, "Game.Stalemate") == 0)
 		{
-			if (!BMO_NoIntroOutroSounds && BOuttro[0]!='\0')
-				EmitSoundToAll(BOuttro);
+			if (!BMO_NoIntroOutroSounds)
+				PlayBossSound(blitzBossIdx, "sound_outtromusic");
 			// Block sound from being played
 			return Plugin_Handled;
 		}
@@ -1851,6 +1897,7 @@ public PostSetup()
 			if (TF2_GetPlayerClass(clientIdx) != TFClass_Medic)
 				continue;
 				
+		    PrintToServer("1");
 			new weapon = GetPlayerWeaponSlot(clientIdx, TFWeaponSlot_Secondary);
 			if (!IsValidEntity(weapon))
 			{
@@ -1908,9 +1955,9 @@ public PostSetup()
 	{
 		if(blitzisboss && UseCustomWeapons)
 		{
-			if(IsValidClient(client, true) && GetClientTeam(client)!=FF2_GetBossTeam())
+			if(IsValidClient(client, true) && GetClientTeam(client)!=GetClientTeam(blitzBossIdx))
 			{
-				//TF2_RegeneratePlayer(client);
+				TF2_RegeneratePlayer(client);
 				CheckWeapons(client, true, true);
 				HealPlayer(client);
 			}
@@ -1988,15 +2035,18 @@ public Action:OnPlayerDeath(Handle:event, const String:name[], bool:dontBroadcas
 		else
 			SetEventString(event, "weapon", "saw_kill");
 
-		float rageonkill = FF2_GetAbilityArgumentFloat(blitzBossIdx,this_plugin_name,BLITZSETUP,13,0.0);
-		float bRage = FF2_GetBossCharge(blitzBossIdx,0);
+
+		float rageonkill = FF2R_GetBossData(blitzBossIdx).GetAbility(BLITZSETUP).GetFloat("arg13", 0.0);
+		float bRage = FF2R_GetBossData(blitzBossIdx).GetCharge(0);
 
 		if(rageonkill)
 		{
 			if(100.0 - bRage < rageonkill) // We don't want RAGE to exceed more than 100%
-				FF2_SetBossCharge(blitzBossIdx, 0, bRage + (100.0 - bRage));
+				FF2R_GetBossData(blitzBossIdx).SetCharge(0, bRage + (100.0 - bRage));
+				//FF2_SetBossCharge(blitzBossIdx, 0, bRage + (100.0 - bRage));
 			else if (100.0 - bRage > rageonkill)
-				FF2_SetBossCharge(blitzBossIdx, 0, bRage+rageonkill);
+				FF2R_GetBossData(blitzBossIdx).SetCharge(0, bRage + rageonkill);
+				//FF2_SetBossCharge(blitzBossIdx, 0, bRage+rageonkill);
 		}
 
 		if(GetEntPropEnt(attacker, Prop_Send, "m_hActiveWeapon") == GetPlayerWeaponSlot(attacker, TFWeaponSlot_Primary))
@@ -2034,7 +2084,8 @@ public Action:RoundResultSound(Handle:hTimer, any:userid)
 		strcopy(BlitzRoundResult, PLATFORM_MAX_PATH, BlitzIsDefeated[GetRandomInt(0, sizeof(BlitzIsDefeated)-1)]);	
 	for(new i = 1; i <= MaxClients; i++ )
 	{
-		if(IsClientInGame(i) && IsClientConnected(i) && GetClientTeam(i) != FF2_GetBossTeam())
+		
+		if(IsClientInGame(i) && IsClientConnected(i) && GetClientTeam(i) != GetClientTeam(blitzBossIdx))
 		{
 			if ((BMO_Flags & BMO_FLAG_NO_END_ADMIN_MESSAGES) == 0)
 				EmitSoundToClient(i, BlitzRoundResult);	
@@ -2066,9 +2117,11 @@ public RemoveUber(Boss)
  
 public Blitz_HUDSyncTick(Float:curTime)
 {
+	if (ClientHUDS == null)
+        return;
 	if(curTime>=Blitzkrieg_FindBlitzkriegAt)
 	{
-		if(FF2_GetRoundState()>0)
+		if(FF2R_GetGamemodeType() == 0)
 		{
 			Blitzkrieg_FindBlitzkriegAt=FAR_FUTURE;
 			return;
@@ -2077,8 +2130,12 @@ public Blitz_HUDSyncTick(Float:curTime)
 		{
 			if(!IsValidClient(clientIdx))
 				continue;
-			new bossIdx=FF2_GetBossIndex(clientIdx);
-			if(bossIdx>=0 && FF2_HasAbility(bossIdx, this_plugin_name, "blitzkrieg_config"))
+			new bossIdx=clientIdx;
+			
+			if (!FF2R_GetBossData(bossIdx))
+				return;
+
+			if(bossIdx>=0 && FF2R_GetBossData(bossIdx).GetAbility("blitzkrieg_config"))
 			{
 				blitzisboss = true;
 				Blitz_AddHooks();
@@ -2086,18 +2143,15 @@ public Blitz_HUDSyncTick(Float:curTime)
 				RageIsBarrage = false;
 
 				// Intro BGM
-				if(!(FF2_HasAbility(bossIdx, this_plugin_name, BMO_STRING) && (BMO_NoIntroOutroSounds = FF2_GetAbilityArgument(bossIdx, this_plugin_name, BMO_STRING, 7)) != 0))
+				if(!(FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING) && (BMO_NoIntroOutroSounds = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetInt("arg7")) != 0))
 				{
-					char sound[PLATFORM_MAX_PATH];
 				
-					if(FF2_RandomSound("sound_intromusic", sound, sizeof(sound), bossIdx))
-					{
-						EmitSoundToAll(sound);
-					}	
-					if(FF2_RandomSound("sound_outtromusic", sound, sizeof(sound), bossIdx) && !(FF2_HasAbility(bossIdx, this_plugin_name, BMO_STRING) && (BMO_NoIntroOutroSounds = FF2_GetAbilityArgument(bossIdx, this_plugin_name, BMO_STRING, 7)) != 0))
+					PlayBossSound(bossIdx, "sound_intromusic");
+
+					/*if(FF2_RandomSound("sound_outtromusic", sound, sizeof(sound), bossIdx) && !(FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING) && (BMO_NoIntroOutroSounds = FF2R_GetBossData(bossIdx).GetAbility(BMO_STRING).GetInt(7)) != 0))
 					{
 						BOuttro=sound;
-					}
+					}*/
 				}
 			}
 		}
@@ -2106,7 +2160,7 @@ public Blitz_HUDSyncTick(Float:curTime)
 	
 	if (curTime >= Blitz_HUDSync)
 	{
-		if(FF2_GetRoundState()!=1)
+		if(FF2R_GetGamemodeType() == 0)
 		{
 			Blitz_HUDSync=FAR_FUTURE;
 			return;
@@ -2116,6 +2170,8 @@ public Blitz_HUDSyncTick(Float:curTime)
 		new String:ClientHudTxt[MAXPLAYERS+1][MAX_CENTER_TEXT_LENGTH];
 		for(new clientIdx=1;clientIdx<=MaxClients;clientIdx++)
 		{
+			
+			
 			if (IsValidClient(clientIdx) && !(GetClientButtons(clientIdx) & IN_SCORE))
 			{
 				if(IsBoss(clientIdx) && IsBlitzkrieg[clientIdx])
@@ -2127,21 +2183,25 @@ public Blitz_HUDSyncTick(Float:curTime)
 					SetHudTextParams(-1.0, 0.99, 0.4, 255, 255, 255, 255);	
 					ShowSyncHudText(clientIdx, StatHUDS, statHUD[clientIdx], bWins[clientIdx], bLosses[clientIdx], bKills[clientIdx], bDeaths[clientIdx]);
 				}
-			
-				if(IsPlayerAlive(clientIdx) && GetClientTeam(clientIdx)!=FF2_GetBossTeam())
+				// validate client being checked
+				
+				if (clientIdx <= 0 || clientIdx > MaxClients)
 				{
-					SetHudTextParams(-1.0, 0.75, 0.4, 255, 255, 255, 255);
-					if(MaxClientRevives>0)
+				
+					if(IsPlayerAlive(clientIdx) && GetClientTeam(clientIdx)!=GetClientTeam(blitzBossIdx))
 					{
-						Format(ClientHudTxt[clientIdx], sizeof(ClientHudTxt[]), BHS_ClientHUD[clientIdx], DifficultyLevelString[clientIdx], clientRevives[clientIdx], MaxClientRevives);
+						SetHudTextParams(-1.0, 0.75, 0.4, 255, 255, 255, 255);
+						if(MaxClientRevives>0)
+						{
+							Format(ClientHudTxt[clientIdx], sizeof(ClientHudTxt[]), BHS_ClientHUD[clientIdx], DifficultyLevelString[clientIdx], clientRevives[clientIdx], MaxClientRevives);
+						}
+						else
+						{
+							Format(ClientHudTxt[clientIdx], sizeof(ClientHudTxt[]), BHS_ClientHUD[clientIdx], DifficultyLevelString[clientIdx]);				
+						}
+						ShowSyncHudText(clientIdx, ClientHUDS, ClientHudTxt[clientIdx]);			
 					}
-					else
-					{
-						Format(ClientHudTxt[clientIdx], sizeof(ClientHudTxt[]), BHS_ClientHUD[clientIdx], DifficultyLevelString[clientIdx]);				
-					}
-					ShowSyncHudText(clientIdx, ClientHUDS, ClientHudTxt[clientIdx]);			
 				}
-			
 				if(!IsPlayerAlive(clientIdx))
 				{
 					new observerIdx=GetEntPropEnt(clientIdx, Prop_Send, "m_hObserverTarget");
@@ -2177,11 +2237,16 @@ public Blitz_HUDSyncTick(Float:curTime)
 			wavesDone++;
 			BlitzCount+=startTime;
 			Blitz_WaveTick+=0.01;
+			
+			for (new i = 1; i <= MaxClients; i++)
+			{
+				givenSurvivalPoints[i] = false;
+			}
 			return;
 		}
 		
 		static BlitzTimePassed=0;
-		if(FF2_GetRoundState()!=1)
+		if(FF2R_GetGamemodeType() == 0)
 		{	
 			wavesDone=0;
 			BlitzCount=startTime;
@@ -2234,7 +2299,7 @@ public Blitz_HUDSyncTick(Float:curTime)
 				{
 					ItzBlitzkriegTime(clientIdx);
 				}
-				if(IsPlayerAlive(clientIdx) && !IsBoss(clientIdx))
+				/*if(IsPlayerAlive(clientIdx) && !IsBoss(clientIdx))
 				{
 					// Give them survival points based on number of rockets
 					new Handle:hPoints=CreateEvent("player_escort_score", true);
@@ -2242,39 +2307,80 @@ public Blitz_HUDSyncTick(Float:curTime)
 					SetEventInt(hPoints, "points", rocketCount);
 					FireEvent(hPoints);
 						
-					new qPoints=FF2_GetQueuePoints(clientIdx)+(BlitzTimePassed/4);
-					FF2_SetQueuePoints(clientIdx, qPoints);
-					CPrintToChat(clientIdx, "{olive}[FF2]{default} You have earned %i queue points for surviving a wave of %i rockets for %i seconds", qPoints, rocketCount, BlitzTimePassed);
+					int damage, healing, assist;
+					FF2R_GetClientScore(clientIdx, damage, healing, assist);
+
+					// example: add bonus assist points
+					assist += (BlitzTimePassed/4);
+					FF2R_SetClientAssist(clientIdx, assist);
+					
+					CPrintToChat(clientIdx, "{olive}[FF2]{default} You have earned %i queue points for surviving a wave of %i rockets for %i seconds", (BlitzTimePassed/4), rocketCount, BlitzTimePassed);
 						
 					TF2_RegeneratePlayer(clientIdx);
-					CheckWeapons(clientIdx, false, true);
+					CheckWeapons(clientIdx, false, false);
 					HealPlayer(clientIdx);
+				}*/
+				if (BlitzCount == startTime) // give points only once at start of wave
+				{
+					if (IsPlayerAlive(clientIdx) && !IsBoss(clientIdx))
+					{
+						if (!givenSurvivalPoints[clientIdx])
+						{
+							// give points once
+							new Handle:hPoints=CreateEvent("player_escort_score", true);
+							SetEventInt(hPoints, "player", clientIdx);
+							SetEventInt(hPoints, "points", rocketCount);
+							FireEvent(hPoints);
+
+							// bonus assist points
+							int damage, healing, assist;
+							FF2R_GetClientScore(clientIdx, damage, healing, assist);
+							assist += (BlitzTimePassed/4);
+							FF2R_SetClientAssist(clientIdx, assist);
+
+							// chat notification
+							CPrintToChat(clientIdx, "{olive}[FF2]{default} You have earned %i queue points for surviving a wave of %i rockets for %i seconds", (BlitzTimePassed/4), rocketCount, BlitzTimePassed);
+
+							// regeneration
+							TF2_RegeneratePlayer(clientIdx);
+							HealPlayer(clientIdx);
+							givenSurvivalPoints[clientIdx] = true;
+						}
+					}
 				}
 			}
 		}
 	
 		if(BlitzCount<=10)
 		{
-			char sound[PLATFORM_MAX_PATH];
 			switch(BlitzCount)
 			{
 				case 0: // Give ammo & reset timer
 				{
-					NullRockets();
-					if(FF2_RandomSound("sound_blitz_countdown_reset", sound, sizeof(sound), blitzBossIdx))
-					{
-						EmitSoundToAll(sound);
-					}
+					//NullRockets();
+					PlayBossSound(blitzBossIdx, "sound_blitz_countdown_reset");
 					rocketCount=0;
 					
-					if(maxWaves>0 && wavesDone>=maxWaves)
+					if(maxWaves>0 && wavesDone>=maxWaves && maxWaves!= 0)
 					{
-						ForceTeamWin(0);
-						wavesDone=0;
-						BlitzCount=startTime;
-						BlitzTimePassed=0;
-						Blitz_WaveTick=FAR_FUTURE;
-						return;
+						bool enemyAlive = false;
+						for (new i = 1; i <= MaxClients; i++)
+						{
+							if (IsPlayerAlive(i) && GetClientTeam(i) != GetClientTeam(blitzBossIdx))
+							{
+								enemyAlive = true;
+								break;
+							}
+						}
+						if (!enemyAlive)
+						{
+							ForceTeamWin(0); // boss team wins
+							wavesDone=0;
+							BlitzCount=startTime;
+							BlitzTimePassed=0;
+							Blitz_WaveTick=FAR_FUTURE;
+							return;
+						}
 					}
 					
 					wavesDone++;
@@ -2286,16 +2392,14 @@ public Blitz_HUDSyncTick(Float:curTime)
 				}
 				case 10,9,8,7,6,5,4,3,2,1:
 				{
-					if(FF2_RandomSound("sound_blitz_countdown_tick", sound, sizeof(sound), blitzBossIdx))
-					{
-						EmitSoundToAll(sound);
-					}
+					PlayBossSound(blitzBossIdx, "sound_blitz_countdown_tick");
 				}
 			}				
 		}
 		BlitzCount--;
 		BlitzTimePassed++;
 		Blitz_WaveTick+=1.0;
+		
 	}
 }
 public Blitz_Tick(Float:curTime)
@@ -2345,7 +2449,7 @@ public Blitz_Tick(Float:curTime)
 		}
 		else if (Blitz_RemoveReviveMarkerAt[clientIdx] != FAR_FUTURE)
 		{
-			if (IsBlitzkrieg[clientIdx] && !IsValidClient(clientIdx, true) || GetClientTeam(clientIdx) == FF2_GetBossTeam() || GetClientTeam(clientIdx) < 2)
+			if (IsBlitzkrieg[clientIdx] && !IsValidClient(clientIdx, true) || GetClientTeam(clientIdx) == GetClientTeam(blitzBossIdx) || GetClientTeam(clientIdx) < 2)
 			{
 				RemoveReanimator(clientIdx);
 			}
@@ -2721,7 +2825,7 @@ public bool:SPT_TryTeleport(clientIdx)
 
 public Rage_sarysaPointTeleport(bossIdx)
 {
-	new clientIdx = GetClientOfUserId(FF2_GetBossUserId(bossIdx));
+	new clientIdx = GetClientOfUserId(bossIdx);
 	if (!IsValidClient(clientIdx, true) || !SPT_CanUse[clientIdx])
 		return;
 	
@@ -2825,7 +2929,7 @@ public Blitz_SetRocketBounce(entity, const String: classname[])
 	}
 }
 
-public Action:RemoveEntity(Handle:timer, any:entid)
+public Action:Timer_RemoveEntity(Handle:timer, any:entid)
 {
 	new entity = EntRefToEntIndex(entid);
 	if (IsValidEdict(entity) && entity > MaxClients)
@@ -3192,7 +3296,7 @@ public bool:TraceRayDontHitSelf(entity, mask, any:data)
 	{
 		if(found) break;
 		if(!IsValidClient(clientIdx, false)) continue;
-		int bossIdx=FF2_GetBossIndex(clientIdx);
+		int bossIdx=clientIdx;
 		if(bossIdx==-1)	continue;
 		if(FF2_HasAbility(bossIdx, "M7_bloodrider", "bloodrider_config"))
 		{
@@ -3209,7 +3313,7 @@ public bool:TraceRayDontHitSelf(entity, mask, any:data)
 
 stock void ClassResponses(int client)
 {
-	if(IsValidClient(client, true) && GetClientTeam(client)!=FF2_GetBossTeam())
+	if(IsValidClient(client, true) && GetClientTeam(client)!=GetClientTeam(blitzBossIdx))
 	{
 		char Reaction[PLATFORM_MAX_PATH];
 		switch(TF2_GetPlayerClass(client))
@@ -3327,7 +3431,7 @@ stock void DropReviveMarker(int client)
 							
 		default: // Has a limit of number of times player can be revived
 		{
-			static int revivecount[MAXPLAYERS+1] = 0;
+			static int revivecount[MAXPLAYERS+1] = { 0 };
 			if(revivecount[client] >= MaxClientRevives)
 			{
 			
@@ -3376,14 +3480,20 @@ stock int ReadHexOrDecInt(char[] hexOrDecString)
 stock int ReadHexOrDecString(int bossIdx, const char[] ability_name, int argIdx)
 {
 	static char hexOrDecString[HEX_OR_DEC_STRING_LENGTH];
-	FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, ability_name, argIdx, hexOrDecString, HEX_OR_DEC_STRING_LENGTH);
+	char key[16];
+	FormatEx(key, sizeof(key), "arg%d", argIdx);
+	FF2R_GetBossData(bossIdx).GetAbility(ability_name).GetString(key, hexOrDecString, HEX_OR_DEC_STRING_LENGTH);
+	//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, ability_name, argIdx, hexOrDecString, HEX_OR_DEC_STRING_LENGTH);
 	return ReadHexOrDecInt(hexOrDecString);
 }
 
 stock int ReadModelToInt(int bossIdx, const char[] ability_name, int argInt)
 {
+	char key[16];
+	FormatEx(key, sizeof(key), "arg%d", argInt);
 	static char modelFile[MAX_MODEL_FILE_LENGTH];
-	FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, ability_name, argInt, modelFile, MAX_MODEL_FILE_LENGTH);
+	FF2R_GetBossData(bossIdx).GetAbility(ability_name).GetString(key, modelFile, MAX_MODEL_FILE_LENGTH);
+	//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, ability_name, argInt, modelFile, MAX_MODEL_FILE_LENGTH);
 	
 	if(modelFile[0]=='\0' && FileExists(BLITZ_ROCKET, true))
 	{
@@ -3446,13 +3556,20 @@ stock void Nope(int clientIdx)
 
 stock void ReadCenterText(int bossIdx, const char[] ability_name, int argInt, char[] centerText)
 {
-	FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, ability_name, argInt, centerText, MAX_CENTER_TEXT_LENGTH);
+	char key[16];
+	FormatEx(key, sizeof(key), "arg%d", argInt);
+	FF2R_GetBossData(bossIdx).GetAbility(ability_name).GetString(key, centerText, MAX_CENTER_TEXT_LENGTH);
+
+	//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, ability_name, argInt, centerText, MAX_CENTER_TEXT_LENGTH);
 	ReplaceString(centerText, MAX_CENTER_TEXT_LENGTH, "\\n", "\n");
 }
 
 stock void ReadSound(int bossIdx, const char[] ability_name, int argInt, char[] soundFile)
 {
-	FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, ability_name, argInt, soundFile, MAX_SOUND_FILE_LENGTH);
+	char key[16];
+	FormatEx(key, sizeof(key), "arg%d", argInt);
+	FF2R_GetBossData(bossIdx).GetAbility(ability_name).GetString(key, soundFile, MAX_SOUND_FILE_LENGTH);
+	//FF2_GetAbilityArgumentString(bossIdx, this_plugin_name, ability_name, argInt, soundFile, MAX_SOUND_FILE_LENGTH);
 	if (strlen(soundFile) > 3)
 		PrecacheSound(soundFile);
 }
@@ -3479,13 +3596,13 @@ stock int ParticleEffectAt(float position[3], char[] effectName, float duration 
 		ActivateEntity(particle);
 		AcceptEntityInput(particle, "start");
 		if (duration > 0.0)
-			CreateTimer(duration, RemoveEntity, EntIndexToEntRef(particle), TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(duration, Timer_RemoveEntity, EntIndexToEntRef(particle), TIMER_FLAG_NO_MAPCHANGE);
 	}
 	return particle;
 }
 
 Handle Blitz_EquipWearable = null;
-stock int Wearable_EquipWearable(int client, int wearable)
+stock bool Wearable_EquipWearable(int client, int wearable)
 {
 	if(Blitz_EquipWearable==null)
 	{
@@ -3493,7 +3610,7 @@ stock int Wearable_EquipWearable(int client, int wearable)
 		if(config==null)
 		{
 			LogError("[FF2] EquipWearable gamedata could not be found; make sure /gamedata/equipwearable.txt exists.");
-			return;
+			return false;
 		}
 
 		StartPrepSDKCall(SDKCall_Player);
@@ -3503,10 +3620,10 @@ stock int Wearable_EquipWearable(int client, int wearable)
 		if((Blitz_EquipWearable=EndPrepSDKCall())==null)
 		{
 			LogError("[FF2] Couldn't load SDK function (CTFPlayer::EquipWearable). SDK call failed.");
-			return;
+			return false;
 		}
 	}
-	SDKCall(Blitz_EquipWearable, client, wearable);
+	return SDKCall(Blitz_EquipWearable, client, wearable);
 } 
 
 Handle Blitz_IsWearable = null;
@@ -3662,9 +3779,22 @@ stock void SetAmmo(int client, int slot, int ammo)
 }
 
 stock bool IsBoss(int client)
-{
-	if(TF2_GetClientTeam(client)!=view_as<TFTeam>(FF2_GetBossTeam())) return false;
-	if(FF2_GetBossIndex(client)==-1) return false;
+{	
+	// validate client being checked
+    if (client <= 0 || client > MaxClients)
+        return false;
+
+    if (!IsClientInGame(client) || IsFakeClient(client))
+        return false;
+
+    // validate boss index
+    if (blitzBossIdx <= 0 || blitzBossIdx > MaxClients)
+        return false;
+
+    if (!IsClientInGame(blitzBossIdx) || IsFakeClient(blitzBossIdx))
+        return false;
+	
+	if(TF2_GetClientTeam(client)!=view_as<TFTeam>(GetClientTeam(blitzBossIdx))) return false;
 	return true;
 }
 
@@ -3985,6 +4115,7 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 	
 	char classname[64];
 	int weapon, index=-1;
+	char key[16];
 	for(int slot=0;slot<=5;slot++)
 	{
 		weapon=GetPlayerWeaponSlot(client, slot);
@@ -3999,6 +4130,7 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 		
 			if(!StrContains(classname, "tf_weapon_rocketlauncher") && (index!=127 || index!=228 || index!=414 || index!=441 || index!=730 || index!=1085 || index!=1104)) // Rocket Launcher
 			{
+				
 				if(switchweapons)
 				{
 					TF2_RemoveWeaponSlot(client, slot);
@@ -4006,10 +4138,14 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 				}
 				if(weaponInfo)
 				{
-					FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+2, text2, sizeof(text2)); // Rocket Launcher
+					
+					FormatEx(key, sizeof(key), "arg%d", arg+2);
+					FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+					//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+2, text2, sizeof(text2)); // Rocket Launcher
 					if(!text2[0])
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 2, text2, sizeof(text2));
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg2", text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 2, text2, sizeof(text2));
 					}
 					CPrintMultilineText(client, text2);
 				}
@@ -4024,10 +4160,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 				}				
 				if(weaponInfo)
 				{
-					FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+3, text2, sizeof(text2)); // Flamethrowers
+					FormatEx(key, sizeof(key), "arg%d", arg+3);
+					FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+					//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+3, text2, sizeof(text2)); // Flamethrowers
 					if(!text2[0])
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 3, text2, sizeof(text2));
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg3", text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 3, text2, sizeof(text2));
 					}
 					CPrintMultilineText(client, text2);
 				}
@@ -4042,10 +4181,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 				}
 				if(weaponInfo)
 				{
-					FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+4, text2, sizeof(text2)); // Grenade Launchers
+					FormatEx(key, sizeof(key), "arg%d", arg+4);
+					FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+					//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+4, text2, sizeof(text2)); // Grenade Launchers
 					if(!text2[0])
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 4, text2, sizeof(text2));
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg4", text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 4, text2, sizeof(text2));
 					}
 					CPrintMultilineText(client, text2);
 				}
@@ -4060,10 +4202,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 				}
 				if(weaponInfo)
 				{
-					FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+5, text2, sizeof(text2)); // Miniguns
+					FormatEx(key, sizeof(key), "arg%d", arg+5);
+					FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+					//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+5, text2, sizeof(text2)); // Miniguns
 					if(!text2[0])
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 5, text2, sizeof(text2));
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg5", text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 5, text2, sizeof(text2));
 					}
 					CPrintMultilineText(client, text2);
 				}
@@ -4078,10 +4223,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 				}
 				if(weaponInfo)
 				{
-					FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+6, text2, sizeof(text2)); // Flareguns
+					FormatEx(key, sizeof(key), "arg%d", arg+6);
+					FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+					//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+6, text2, sizeof(text2)); // Flareguns
 					if(!text2[0])
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 6, text2, sizeof(text2));
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg6", text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 6, text2, sizeof(text2));
 					}
 					CPrintMultilineText(client, text2);
 				}
@@ -4096,7 +4244,9 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 				}
 				if(weaponInfo)
 				{
-					FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+7, text2, sizeof(text2)); // Mediguns
+					FormatEx(key, sizeof(key), "arg%d", arg+7);
+					FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+					//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+7, text2, sizeof(text2)); // Mediguns
 					CPrintMultilineText(client, text2);
 				}
 				Blitz_VerifyMedigunAt[client] = GetEngineTime() + 3.0;
@@ -4111,10 +4261,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 				}
 				if(weaponInfo)
 				{
-					FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+8, text2, sizeof(text2)); // PDA
+					FormatEx(key, sizeof(key), "arg%d", arg+8);
+					FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+					//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+8, text2, sizeof(text2)); // PDA
 					if(!text2[0])
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 8, text2, sizeof(text2));
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg8", text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 8, text2, sizeof(text2));
 					}
 					CPrintMultilineText(client, text2);
 				}
@@ -4132,10 +4285,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+9, text2, sizeof(text2)); // Sandvich
+						FormatEx(key, sizeof(key), "arg%d", arg+9);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+9, text2, sizeof(text2)); // Sandvich
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 9, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg9", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 9, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4149,10 +4305,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+10, text2, sizeof(text2)); // Sandman
+						FormatEx(key, sizeof(key), "arg%d", arg+10);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+10, text2, sizeof(text2)); // Sandman
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 10, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg10", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 10, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4167,10 +4326,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+11, text2, sizeof(text2)); // Direct Hit
+						FormatEx(key, sizeof(key), "arg%d", arg+11);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+11, text2, sizeof(text2)); // Direct Hit
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 11, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg11", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 11, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}			
@@ -4185,10 +4347,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+12, text2, sizeof(text2)); // Buff Banner
+						FormatEx(key, sizeof(key), "arg%d", arg+12);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+12, text2, sizeof(text2)); // Buff Banner
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 12, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg12", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 12, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}	
@@ -4202,10 +4367,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+13, text2, sizeof(text2)); // Backup
+						FormatEx(key, sizeof(key), "arg%d", arg+13);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+13, text2, sizeof(text2)); // Backup
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 13, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg13", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 13, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4219,10 +4387,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+14, text2, sizeof(text2)); // Black Box
+						FormatEx(key, sizeof(key), "arg%d", arg+14);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+14, text2, sizeof(text2)); // Black Box
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 14, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg14", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 14, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4236,10 +4407,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+15, text2, sizeof(text2)); // Loch & Load
+						FormatEx(key, sizeof(key), "arg%d", arg+15);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+15, text2, sizeof(text2)); // Loch & Load
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 15, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg15", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 15, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4253,10 +4427,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+16, text2, sizeof(text2)); // Brass Beast
+						FormatEx(key, sizeof(key), "arg%d", arg+16);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+16, text2, sizeof(text2)); // Brass Beast
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 16, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg16", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 16, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4270,10 +4447,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+17, text2, sizeof(text2)); // Concheror
+						FormatEx(key, sizeof(key), "arg%d", arg+17);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+17, text2, sizeof(text2)); // Concheror
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 17, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg17", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 17, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4287,10 +4467,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+18, text2, sizeof(text2)); // Liberty Launcher
+						FormatEx(key, sizeof(key), "arg%d", arg+18);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+18, text2, sizeof(text2)); // Liberty Launcher
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 18, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg18", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 18, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4304,10 +4487,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+19, text2, sizeof(text2)); // Tomislav
+						FormatEx(key, sizeof(key), "arg%d", arg+19);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+19, text2, sizeof(text2)); // Tomislav
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 19, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg19", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 19, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4321,10 +4507,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+20, text2, sizeof(text2)); // Cow Mangler
+						FormatEx(key, sizeof(key), "arg%d", arg+20);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+20, text2, sizeof(text2)); // Cow Mangler
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 20, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg20", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 20, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4338,10 +4527,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+21, text2, sizeof(text2)); // Wrap Assassin
+						FormatEx(key, sizeof(key), "arg%d", arg+21);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+21, text2, sizeof(text2)); // Wrap Assassin
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 21, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg21", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 21, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4356,10 +4548,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+22, text2, sizeof(text2)); // Beggar's Bazooka
+						FormatEx(key, sizeof(key), "arg%d", arg+22);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+22, text2, sizeof(text2)); // Beggar's Bazooka
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 22, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg22", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 22, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4373,10 +4568,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+23, text2, sizeof(text2)); // Huo-Long Heater
+						FormatEx(key, sizeof(key), "arg%d", arg+23);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+23, text2, sizeof(text2)); // Huo-Long Heater
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 23, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg23", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 23, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4390,10 +4588,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+24, text2, sizeof(text2)); // Loose Cannon
+						FormatEx(key, sizeof(key), "arg%d", arg+24);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+24, text2, sizeof(text2)); // Loose Cannon
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 24, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg24", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 24, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4407,10 +4608,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+25, text2, sizeof(text2)); // Air Strike
+						FormatEx(key, sizeof(key), "arg%d", arg+25);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+25, text2, sizeof(text2)); // Air Strike
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 25, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg25", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 25, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4424,10 +4628,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+26, text2, sizeof(text2)); // Panic Attack
+						FormatEx(key, sizeof(key), "arg%d", arg+26);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+26, text2, sizeof(text2)); // Panic Attack
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 26, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg26", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 26, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4441,10 +4648,13 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 					}
 					if(weaponInfo)
 					{
-						FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+27, text2, sizeof(text2)); // Iron Bomber
+						FormatEx(key, sizeof(key), "arg%d", arg+27);
+						FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString(key, text2, sizeof(text2));
+						//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", arg+27, text2, sizeof(text2)); // Iron Bomber
 						if(!text2[0])
 						{
-							FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 27, text2, sizeof(text2));
+							FF2R_GetBossData(blitzBossIdx).GetAbility("blitzkrieg_phrases").GetString("arg27", text2, sizeof(text2));
+							//FF2_GetAbilityArgumentString(blitzBossIdx, this_plugin_name, "blitzkrieg_phrases", 27, text2, sizeof(text2));
 						}
 						CPrintMultilineText(client, text2);
 					}
@@ -4488,28 +4698,34 @@ public void CheckWeapons(int client, bool weaponInfo, bool switchweapons)
 
 public void SuperDanmakuHell(int client, int boss)
 {
-	int bldrIdx[MAXPLAYERS+1]=-1;
-	int blitzIdx[MAXPLAYERS+1]=-1;
+	int bldrIdx[MAXPLAYERS+1]= { -1 };
+	int blitzIdx[MAXPLAYERS+1]= { -1 };
 	char proj[32], projs[32][32];
-	FF2_GetAbilityArgumentString(boss, this_plugin_name, SDHELL, 1, proj, sizeof(proj));
+	FF2R_GetBossData(boss).GetAbility(SDHELL).GetString("arg1", proj, sizeof(proj));
+	//FF2_GetAbilityArgumentString(boss, this_plugin_name, SDHELL, 1, proj, sizeof(proj));
 	
 	float pos[3], pos2[3], distance;
 	GetEntPropVector(client, Prop_Send, "m_vecOrigin", pos);
-	float dist=FF2_GetAbilityArgumentFloat(boss,this_plugin_name,SDHELL, 2, FF2_GetRageDist(boss, this_plugin_name, SDHELL));	//range
+	
+	float dist=FF2R_GetBossData(boss).GetAbility(SDHELL).GetFloat("arg2", 9999.0);	//range
 	
 	int bossIdx;
 	for(int player=1;player<=MaxClients;player++)
 	{
 		if(!IsValidClient(player, true))
 			continue;
-		bossIdx=FF2_GetBossIndex(player);
+		bossIdx=player;
 		if(bossIdx>=0)
 		{
-			if(FF2_HasAbility(bossIdx, this_plugin_name, BLITZSETUP))
+			if (!FF2R_GetBossData(bossIdx))
+				return;
+
+			if(FF2R_GetBossData(bossIdx).GetAbility(BLITZSETUP))
 			{
 				blitzIdx[player]=bossIdx;
 			}
-			if(FF2_HasAbility(bossIdx, this_plugin_name, BLDRSETUP))
+
+			if(FF2R_GetBossData(bossIdx).GetAbility(BLDRSETUP))
 			{
 				bldrIdx[player]=bossIdx;
 			}		
@@ -4527,7 +4743,7 @@ public void SuperDanmakuHell(int client, int boss)
 			if(!IsValidClient(companion, true))
 				continue;
 	
-			bossIdx=FF2_GetBossIndex(companion);
+			bossIdx=companion;
 			if(bossIdx<0 || blitzIdx[companion]==blitzIdx[client] || bldrIdx[companion]==bldrIdx[client]) // Skip over the main boss and non-bosses
 				continue;
 			
@@ -4546,8 +4762,8 @@ public void SuperDanmakuHell(int client, int boss)
 		
 		SetEntityMoveType(client, MOVETYPE_NONE);
 		SetEntityMoveType(companionIdx, MOVETYPE_NONE);
-		CreateTimer(FF2_GetAbilityArgumentFloat(boss, this_plugin_name, SDHELL, 3), Timer_YouCanWalk, client);
-		CreateTimer(FF2_GetAbilityArgumentFloat(boss, this_plugin_name, SDHELL, 3), Timer_YouCanWalk, companionIdx);
+		CreateTimer(FF2R_GetBossData(boss).GetAbility(SDHELL).GetFloat("arg3"), Timer_YouCanWalk, client);
+		CreateTimer(FF2R_GetBossData(boss).GetAbility(SDHELL).GetFloat("arg3"), Timer_YouCanWalk, companionIdx);
 		
 		int rocketLauncher=RandomDanmaku(blitzIdx[client]==boss ? client : companionIdx, 9, true);
 		int grenadeLauncher=0; // Need grenade launcher stats here with 413 ; 1 attribute in place.
@@ -4576,4 +4792,39 @@ public Action Timer_YouCanWalk(Handle timer, any client)
 		return Plugin_Stop;
 	SetEntityMoveType(client, MOVETYPE_WALK);
 	return Plugin_Continue;
+}
+
+int GetBossClients(int clients[MAX_BOSS_CLIENTS])
+{
+    int count = 0;
+
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (IsClientInGame(i) && !IsFakeClient(i) && i == blitzBossIdx)
+        {     
+			clients[count++] = i; 
+        }
+    }
+
+    return count;
+}
+void PlayBossSound(int boss, const char[] soundKey)
+{
+    int clients[MAX_BOSS_CLIENTS];
+    int numClients = GetBossClients(clients);
+	if(numClients <= 0)
+		return;
+
+    bool success = FF2R_EmitBossSound(
+        clients,           // array of clients
+        numClients,        // number of clients
+        soundKey,          // boss sound key, e.g., "sound_blitz_medicrage"
+        boss               // boss client index
+        // all other parameters are default
+    );
+
+    if (!success)
+    {
+        PrintToServer("Failed to play boss sound '%s' for boss %d", soundKey, boss);
+    }
 }
